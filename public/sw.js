@@ -1,5 +1,11 @@
-const CACHE_NAME = "klosis-cache-v1";
-const APP_SHELL = ["/", "/index.html", "/manifest.webmanifest", "/icons/icon.svg"];
+const CACHE_NAME = "klosis-cache-v2";
+const BASE_PATH = getBasePath();
+const APP_SHELL = [
+  BASE_PATH,
+  resolvePath("index.html"),
+  resolvePath("manifest.webmanifest"),
+  resolvePath("icons/icon.svg"),
+];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -86,3 +92,11 @@ function isModelAsset(url) {
   );
 }
 
+function getBasePath() {
+  const pathname = new URL(self.registration.scope).pathname;
+  return pathname.endsWith("/") ? pathname : `${pathname}/`;
+}
+
+function resolvePath(relativePath) {
+  return `${BASE_PATH}${relativePath}`;
+}

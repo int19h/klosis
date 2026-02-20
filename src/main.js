@@ -3,6 +3,12 @@ import {
   env as hfEnv,
   pipeline as hfPipeline,
 } from "@huggingface/transformers";
+import {
+  BrivlaType,
+  analyseBrivla as analyseBrivlaFromJvotci,
+  normalise as normaliseLojbanWord,
+  searchSelrafsiFromRafsi,
+} from "./vendor/latkerlo-jvotci.js";
 import ortWasmThreadedMjsUrl from "./ort/ort-wasm-simd-threaded.jsep.mjs?url";
 import ortWasmThreadedWasmUrl from "./ort/ort-wasm-simd-threaded.jsep.wasm?url";
 
@@ -32,7 +38,9 @@ const SEARCH_DEBOUNCE_MS = 350;
 const SEARCH_QUERY_PARAM = "q";
 
 let embeddingPipelinePromise = null;
+const embeddingPipelineProgressSubscribers = new Set();
 let mathJaxReadyPromise = null;
+const rafsiDecompositionCache = new Map();
 
 const elements = {
   emptyState: document.getElementById("empty-state"),
@@ -41,11 +49,14 @@ const elements = {
   downloadButton: document.getElementById("download-button"),
   updateButton: document.getElementById("update-button"),
   queryInput: document.getElementById("query-input"),
+  queryRafsi: document.getElementById("query-rafsi"),
   searchMeta: document.getElementById("search-meta"),
   results: document.getElementById("results"),
   sentinel: document.getElementById("results-sentinel"),
   downloadProgress: document.getElementById("download-progress"),
   downloadProgressLabel: document.getElementById("download-progress-label"),
+  modelProgress: document.getElementById("model-progress"),
+  modelProgressLabel: document.getElementById("model-progress-label"),
   importProgress: document.getElementById("import-progress"),
   importProgressLabel: document.getElementById("import-progress-label"),
   importStatusText: document.getElementById("import-status-text"),
@@ -60,6 +71,7 @@ const state = {
   searchInProgress: false,
   searchToken: 0,
   currentQuery: "",
+  queryRafsiBreakdown: null,
   resultOrder: [],
   resultScores: null,
   renderedResults: 0,
@@ -107,12 +119,14 @@ function makeEmptyCorpus() {
     vectorDim: 0,
     entries: [],
     vectors: null,
+    wordIndexesByKey: new Map(),
   };
 }
 
 function clearCorpusCache() {
   state.corpus = makeEmptyCorpus();
   state.corpusLoadPromise = null;
+  rafsiDecompositionCache.clear();
 }
 
 function configureTransformers() {
@@ -146,11 +160,43 @@ function configureTransformers() {
   }
 }
 
+function dispatchEmbeddingPipelineProgress(event) {
+  for (const callback of embeddingPipelineProgressSubscribers) {
+    try {
+      callback(event);
+    } catch (error) {
+      console.warn("Embedding progress callback failed:", error);
+    }
+  }
+}
+
 async function createEmbeddingPipeline() {
   return hfPipeline("feature-extraction", EMBEDDING_MODEL, {
     dtype: EMBEDDING_DTYPE,
     device: EMBEDDING_DEVICE,
+    progress_callback: dispatchEmbeddingPipelineProgress,
   });
+}
+
+async function ensureEmbeddingPipeline(progressCallback = null) {
+  if (typeof progressCallback === "function") {
+    embeddingPipelineProgressSubscribers.add(progressCallback);
+  }
+
+  if (!embeddingPipelinePromise) {
+    embeddingPipelinePromise = createEmbeddingPipeline().catch((error) => {
+      embeddingPipelinePromise = null;
+      throw error;
+    });
+  }
+
+  try {
+    return await embeddingPipelinePromise;
+  } finally {
+    if (typeof progressCallback === "function") {
+      embeddingPipelineProgressSubscribers.delete(progressCallback);
+    }
+  }
 }
 
 async function embedTexts(texts) {
@@ -162,14 +208,7 @@ async function embedTexts(texts) {
     };
   }
 
-  if (!embeddingPipelinePromise) {
-    embeddingPipelinePromise = createEmbeddingPipeline().catch((error) => {
-      embeddingPipelinePromise = null;
-      throw error;
-    });
-  }
-
-  const pipe = await embeddingPipelinePromise;
+  const pipe = await ensureEmbeddingPipeline();
   const output = await pipe(texts, {
     pooling: "mean",
     normalize: true,
@@ -557,6 +596,7 @@ async function refreshDictionaryState() {
 
   if (state.dictionaryCount === 0) {
     clearCorpusCache();
+    setQueryRafsiBreakdown(null);
     clearSearchResults();
     setMode("empty");
     elements.searchMeta.textContent =
@@ -584,6 +624,7 @@ async function importDictionary() {
   clearError();
   setMode("import");
   setDownloadProgress(0, 1);
+  setModelProgress(0, "Waiting for embedding model...");
   setImportProgress(0, 1);
   setImportStatus("Downloading dictionary JSON...");
 
@@ -634,6 +675,7 @@ async function importDictionary() {
       };
       await writeDictionaryMetadataToDb(metadata);
       await refreshDictionaryState();
+      setModelProgress(100, "No embedding needed for empty dictionary.");
       setImportStatus("Import complete: dictionary is empty.");
       return;
     }
@@ -643,6 +685,7 @@ async function importDictionary() {
 
     const sourceIds = new Set();
     const pendingMetadataUpdates = [];
+    let modelReady = false;
     let processed = 0;
     let reused = 0;
     let reembedded = 0;
@@ -695,6 +738,15 @@ async function importDictionary() {
       }
 
       if (embedBatch.length > 0) {
+        if (!modelReady) {
+          setImportStatus("Loading embedding model...");
+          setModelProgressBusy("Starting model load...");
+          await ensureEmbeddingPipeline(handleModelProgressEvent);
+          modelReady = true;
+          setModelProgress(100, "Model ready.");
+          setImportStatus("Merging with local dictionary and generating embeddings...");
+        }
+
         const embeddingInputs = embedBatch.map((item) => item.embeddingInput);
         const matrix = await embedTexts(embeddingInputs);
 
@@ -733,6 +785,10 @@ async function importDictionary() {
       }
 
       await delay(0);
+    }
+
+    if (!modelReady) {
+      setModelProgress(100, "No re-embedding needed.");
     }
 
     if (pendingMetadataUpdates.length > 0) {
@@ -875,10 +931,12 @@ async function readDictionaryCorpusFromDb(metadata) {
       return;
     }
 
+    const word = stringValue(record.word);
     vectorChunks.push(vector);
     entries.push({
       id,
-      word: stringValue(record.word),
+      word,
+      wordMatchKey: normalizeLojbanWordMatchKey(word),
       wordType: stringValue(record.wordType),
       selmaho: stringValue(record.selmaho),
       score: normalizeDictionaryScore(record.score),
@@ -898,6 +956,7 @@ async function readDictionaryCorpusFromDb(metadata) {
   for (let i = 0; i < vectorChunks.length; i += 1) {
     vectors.set(vectorChunks[i], i * vectorDim);
   }
+  const wordIndexesByKey = buildWordIndexesByKey(entries);
 
   return {
     loaded: true,
@@ -905,7 +964,27 @@ async function readDictionaryCorpusFromDb(metadata) {
     vectorDim,
     entries,
     vectors,
+    wordIndexesByKey,
   };
+}
+
+function buildWordIndexesByKey(entries) {
+  const map = new Map();
+  for (let i = 0; i < entries.length; i += 1) {
+    const key =
+      stringValue(entries[i]?.wordMatchKey) ||
+      normalizeLojbanWordMatchKey(entries[i]?.word);
+    if (!key) {
+      continue;
+    }
+    const existing = map.get(key);
+    if (existing) {
+      existing.push(i);
+    } else {
+      map.set(key, [i]);
+    }
+  }
+  return map;
 }
 
 function iterateObjectStore(store, onValue) {
@@ -980,6 +1059,7 @@ async function runSearch() {
   }
 
   if (query.length === 0) {
+    setQueryRafsiBreakdown(null);
     clearSearchResults();
     showImportSummary(
       state.dictionaryMetadata
@@ -1006,10 +1086,23 @@ async function runSearch() {
 
     const corpus = state.corpus;
     if (!corpus.loaded || !corpus.vectors || corpus.entries.length === 0) {
+      setQueryRafsiBreakdown(null);
       clearSearchResults();
       elements.searchMeta.textContent = "No dictionary entries are available.";
       return;
     }
+
+    const queryRafsiBreakdown = decomposeWordToRafsi(query, {
+      corpus,
+      typeHint: "",
+      requireSingleWord: true,
+    });
+    setQueryRafsiBreakdown(queryRafsiBreakdown);
+    const queryRafsiPromotion = collectRafsiPromotionIndexes(
+      queryRafsiBreakdown,
+      corpus,
+      query,
+    );
 
     const mathJaxPromise = ensureMathJaxReady();
     elements.searchMeta.textContent = "Embedding query...";
@@ -1028,7 +1121,13 @@ async function runSearch() {
       return;
     }
 
-    state.resultOrder = ranking.order;
+    state.resultOrder = promoteExactAndRafsiWordMatches(
+      ranking.order,
+      ranking.scores,
+      query,
+      corpus.entries,
+      queryRafsiPromotion,
+    );
     state.resultScores = ranking.scores;
     state.renderedResults = 0;
     elements.results.innerHTML = "";
@@ -1188,6 +1287,16 @@ function buildResultCard(entry, similarity, index) {
     card.append(rafsiRow);
   }
 
+  const rafsiDecomposition = decomposeWordToRafsi(stringValue(entry.word), {
+    corpus: state.corpus,
+    typeHint: stringValue(entry.wordType),
+    requireSingleWord: true,
+  });
+  if (rafsiDecomposition) {
+    card.append(sectionTitle("Rafsi decomposition"));
+    card.append(buildRafsiBreakdownRow(rafsiDecomposition.components));
+  }
+
   const definition = stringValue(entry.definition);
   if (definition) {
     card.append(sectionTitle("Definition"));
@@ -1303,19 +1412,36 @@ function createInlineMathNode(texSource) {
 }
 
 function appendNotesContent(container, notesText) {
+  const segments = splitDollarMathSegments(notesText);
+  for (const segment of segments) {
+    if (segment.type === "math") {
+      container.append(createInlineMathNode(segment.value));
+      continue;
+    }
+
+    appendNotesTextWithLinks(container, segment.value);
+  }
+}
+
+function appendNotesTextWithLinks(container, text) {
+  const plainText = typeof text === "string" ? text : "";
+  if (!plainText) {
+    return;
+  }
+
   const regex = /\{([^{}]+)\}/g;
   let lastIndex = 0;
-  let matched = false;
+  let matchedAny = false;
 
   while (true) {
-    const match = regex.exec(notesText);
+    const match = regex.exec(plainText);
     if (!match) {
       break;
     }
 
-    matched = true;
+    matchedAny = true;
     if (match.index > lastIndex) {
-      container.append(document.createTextNode(notesText.slice(lastIndex, match.index)));
+      container.append(document.createTextNode(plainText.slice(lastIndex, match.index)));
     }
 
     const linkedWord = stringValue(match[1]);
@@ -1328,21 +1454,26 @@ function appendNotesContent(container, notesText) {
     lastIndex = match.index + match[0].length;
   }
 
-  if (!matched) {
-    container.textContent = notesText;
+  if (!matchedAny) {
+    container.append(document.createTextNode(plainText));
     return;
   }
 
-  if (lastIndex < notesText.length) {
-    container.append(document.createTextNode(notesText.slice(lastIndex)));
+  if (lastIndex < plainText.length) {
+    container.append(document.createTextNode(plainText.slice(lastIndex)));
   }
 }
 
 function createNoteWordLink(word) {
+  return createWordSearchLink(word, "notes-link");
+}
+
+function createWordSearchLink(word, className = "notes-link") {
+  const text = stringValue(word);
   const link = document.createElement("a");
-  link.className = "notes-link";
-  link.href = buildSearchUrl(word);
-  link.textContent = word;
+  link.className = className;
+  link.href = buildSearchUrl(text);
+  link.textContent = text;
   link.addEventListener("click", (event) => {
     if (
       event.defaultPrevented ||
@@ -1355,7 +1486,7 @@ function createNoteWordLink(word) {
       return;
     }
     event.preventDefault();
-    setSearchQuery(word, true);
+    setSearchQuery(text, true);
   });
   return link;
 }
@@ -1372,6 +1503,198 @@ function sectionTitle(text) {
   title.className = "section-title";
   title.textContent = text;
   return title;
+}
+
+function setQueryRafsiBreakdown(breakdown) {
+  state.queryRafsiBreakdown = breakdown;
+  elements.queryRafsi.innerHTML = "";
+
+  if (!breakdown || !Array.isArray(breakdown.components) || breakdown.components.length < 2) {
+    elements.queryRafsi.classList.add("hidden");
+    return;
+  }
+
+  const label = document.createElement("span");
+  label.className = "query-rafsi-label";
+  label.textContent = "Rafsi:";
+  elements.queryRafsi.append(label);
+  elements.queryRafsi.append(buildRafsiBreakdownRow(breakdown.components));
+  elements.queryRafsi.classList.remove("hidden");
+}
+
+function buildRafsiBreakdownRow(components) {
+  const row = document.createElement("div");
+  row.className = "rafsi-breakdown-row";
+
+  for (const component of components) {
+    const rafsi = stringValue(component?.rafsi);
+    if (!rafsi) {
+      continue;
+    }
+
+    const part = document.createElement("span");
+    part.className = "rafsi-breakdown-item";
+
+    const rafsiChip = document.createElement("span");
+    rafsiChip.className = "chip rafsi-chip";
+    rafsiChip.textContent = rafsi;
+    part.append(rafsiChip);
+
+    const word = stringValue(component?.word);
+    if (word) {
+      const arrow = document.createElement("span");
+      arrow.className = "rafsi-breakdown-arrow";
+      arrow.textContent = "\u2192";
+      part.append(arrow);
+      part.append(createWordSearchLink(word, "rafsi-link"));
+    }
+
+    row.append(part);
+  }
+
+  return row;
+}
+
+function decomposeWordToRafsi(
+  word,
+  { corpus = state.corpus, typeHint = "", requireSingleWord = true } = {},
+) {
+  const wordText = stringValue(word);
+  if (!wordText) {
+    return null;
+  }
+  if (requireSingleWord && /\s/.test(wordText)) {
+    return null;
+  }
+  if (typeHint && !shouldTryRafsiDecomposition(typeHint)) {
+    return null;
+  }
+
+  const normalized = normalizeForRafsiAnalysis(wordText);
+  if (!normalized) {
+    return null;
+  }
+
+  let cached = rafsiDecompositionCache.get(normalized);
+  if (cached === undefined) {
+    try {
+      const [type, pieces] = analyseBrivlaFromJvotci(normalized);
+      cached = {
+        type: stringValue(type),
+        pieces: Array.isArray(pieces)
+          ? pieces.map((piece) => stringValue(piece)).filter(Boolean)
+          : [],
+      };
+    } catch {
+      cached = null;
+    }
+    rafsiDecompositionCache.set(normalized, cached);
+  }
+
+  if (!cached) {
+    return null;
+  }
+  if (
+    ![BrivlaType.LUJVO, BrivlaType.EXTENDED_LUJVO, BrivlaType.CMEVLA].includes(
+      cached.type,
+    )
+  ) {
+    return null;
+  }
+
+  const components = [];
+  for (const piece of cached.pieces) {
+    if (isRafsiHyphenPiece(piece)) {
+      continue;
+    }
+
+    const rafsi = stringValue(piece);
+    if (!rafsi) {
+      continue;
+    }
+
+    components.push({
+      rafsi,
+      word: resolveRafsiToWord(rafsi, corpus),
+    });
+  }
+
+  if (components.length < 2) {
+    return null;
+  }
+
+  return {
+    type: cached.type,
+    components,
+  };
+}
+
+function shouldTryRafsiDecomposition(typeHint) {
+  const type = stringValue(typeHint).toLowerCase();
+  return type.includes("lujvo") || type.includes("cmevla");
+}
+
+function isRafsiHyphenPiece(piece) {
+  return ["y", "r", "n", "'y"].includes(piece);
+}
+
+function resolveRafsiToWord(rafsi, corpus) {
+  const directWord = stringValue(searchSelrafsiFromRafsi(rafsi));
+  if (directWord) {
+    return findCorpusWordForKey(corpus, normalizeLojbanWordMatchKey(directWord)) || directWord;
+  }
+
+  return findCorpusWordForKey(corpus, normalizeLojbanWordMatchKey(rafsi));
+}
+
+function findCorpusWordForKey(corpus, key) {
+  if (!key) {
+    return "";
+  }
+
+  const matchIndexes = corpus?.wordIndexesByKey?.get(key);
+  if (!Array.isArray(matchIndexes) || matchIndexes.length === 0) {
+    return "";
+  }
+
+  const index = matchIndexes[0];
+  return stringValue(corpus?.entries?.[index]?.word);
+}
+
+function collectRafsiPromotionIndexes(breakdown, corpus, query) {
+  if (!breakdown || !Array.isArray(breakdown.components) || breakdown.components.length === 0) {
+    return [];
+  }
+
+  const queryKey = normalizeLojbanWordMatchKey(query);
+  const seen = new Set();
+  const promoted = [];
+
+  for (const component of breakdown.components) {
+    const word = stringValue(component?.word);
+    if (!word) {
+      continue;
+    }
+
+    const key = normalizeLojbanWordMatchKey(word);
+    if (!key || key === queryKey) {
+      continue;
+    }
+
+    const indexes = corpus?.wordIndexesByKey?.get(key);
+    if (!Array.isArray(indexes)) {
+      continue;
+    }
+
+    for (const index of indexes) {
+      if (!seen.has(index)) {
+        seen.add(index);
+        promoted.push(index);
+      }
+    }
+  }
+
+  return promoted;
 }
 
 function clearSearchResults() {
@@ -1502,6 +1825,93 @@ function setDownloadProgress(downloadedBytes, totalBytes) {
   } else {
     elements.downloadProgressLabel.textContent = `${formatBytes(downloadedBytes)}`;
   }
+}
+
+function setModelProgress(percent, label) {
+  if (elements.modelProgress.hasAttribute("value")) {
+    elements.modelProgress.value = Math.min(Math.max(percent, 0), 100);
+  } else {
+    elements.modelProgress.setAttribute(
+      "value",
+      String(Math.min(Math.max(percent, 0), 100)),
+    );
+  }
+  elements.modelProgressLabel.textContent = label;
+}
+
+function setModelProgressBusy(label) {
+  elements.modelProgress.removeAttribute("value");
+  elements.modelProgressLabel.textContent = label;
+}
+
+function handleModelProgressEvent(event) {
+  const status = stringValue(event?.status).toLowerCase();
+  const artifact = formatModelArtifactName(event?.file || event?.name);
+  const loaded = Number(event?.loaded);
+  const total = Number(event?.total);
+  const progress = Number(event?.progress);
+
+  if (status === "download") {
+    setModelProgressBusy(`Downloading ${artifact}...`);
+    return;
+  }
+
+  if (status === "progress") {
+    if (Number.isFinite(progress)) {
+      if (Number.isFinite(loaded) && Number.isFinite(total) && total > 0) {
+        setModelProgress(
+          progress,
+          `${progress.toFixed(1)}% ${artifact} (${formatBytes(loaded)} / ${formatBytes(total)})`,
+        );
+      } else if (Number.isFinite(loaded) && loaded >= 0) {
+        setModelProgress(
+          progress,
+          `${progress.toFixed(1)}% ${artifact} (${formatBytes(loaded)})`,
+        );
+      } else {
+        setModelProgress(progress, `${progress.toFixed(1)}% ${artifact}`);
+      }
+      return;
+    }
+
+    if (Number.isFinite(loaded) && Number.isFinite(total) && total > 0) {
+      const computed = (loaded / total) * 100;
+      setModelProgress(
+        computed,
+        `${computed.toFixed(1)}% ${artifact} (${formatBytes(loaded)} / ${formatBytes(total)})`,
+      );
+      return;
+    }
+
+    setModelProgressBusy(`Loading ${artifact}...`);
+    return;
+  }
+
+  if (status === "done") {
+    setModelProgressBusy(`Loaded ${artifact}; initializing model...`);
+    return;
+  }
+
+  if (status === "ready") {
+    setModelProgress(100, "Model ready.");
+    return;
+  }
+
+  if (Number.isFinite(progress)) {
+    setModelProgress(progress, `${progress.toFixed(1)}% ${artifact}`);
+    return;
+  }
+
+  setModelProgressBusy("Loading embedding model...");
+}
+
+function formatModelArtifactName(value) {
+  const raw = stringValue(value);
+  if (!raw) {
+    return "model artifact";
+  }
+  const slash = raw.lastIndexOf("/");
+  return slash >= 0 ? raw.slice(slash + 1) : raw;
 }
 
 function setImportProgress(done, total) {
@@ -1756,6 +2166,93 @@ function formatSimilarityPercentage(value) {
   return `${percentage}%`;
 }
 
+function promoteExactAndRafsiWordMatches(
+  order,
+  scores,
+  query,
+  entries,
+  rafsiPromotionOrder = [],
+) {
+  const queryKey = normalizeLojbanWordMatchKey(query);
+  if (!Array.isArray(order) || order.length === 0) {
+    return order;
+  }
+
+  const exactMatches = [];
+  const rafsiMatches = [];
+  const remainder = [];
+  const rafsiMatchSet = new Set(
+    Array.isArray(rafsiPromotionOrder) ? rafsiPromotionOrder : [],
+  );
+
+  for (const index of order) {
+    const entry = entries[index];
+    const entryKey =
+      stringValue(entry?.wordMatchKey) || normalizeLojbanWordMatchKey(entry?.word);
+
+    if (queryKey && entryKey && entryKey === queryKey) {
+      exactMatches.push(index);
+    } else if (rafsiMatchSet.has(index)) {
+      rafsiMatches.push(index);
+    } else {
+      remainder.push(index);
+    }
+  }
+
+  exactMatches.sort((a, b) => {
+    const scoreA = Number(scores?.[a]);
+    const scoreB = Number(scores?.[b]);
+    if (Number.isFinite(scoreA) && Number.isFinite(scoreB) && scoreA !== scoreB) {
+      return scoreB - scoreA;
+    }
+
+    const wordA = stringValue(entries[a]?.word);
+    const wordB = stringValue(entries[b]?.word);
+    return wordA.localeCompare(wordB);
+  });
+
+  const rafsiMatchesSet = new Set(rafsiMatches);
+  const orderedRafsiMatches = [];
+  for (const index of rafsiPromotionOrder) {
+    if (rafsiMatchesSet.has(index)) {
+      orderedRafsiMatches.push(index);
+      rafsiMatchesSet.delete(index);
+    }
+  }
+  for (const index of rafsiMatches) {
+    if (rafsiMatchesSet.has(index)) {
+      orderedRafsiMatches.push(index);
+      rafsiMatchesSet.delete(index);
+    }
+  }
+
+  return exactMatches.concat(orderedRafsiMatches, remainder);
+}
+
+function normalizeLojbanWordMatchKey(value) {
+  const text = stringValue(value);
+  if (!text) {
+    return "";
+  }
+
+  return text
+    .normalize("NFD")
+    .replace(/\p{M}+/gu, "")
+    .toLowerCase()
+    .replace(/[.,]/g, "")
+    .replace(/['’ʼh]/g, "h");
+}
+
+function normalizeForRafsiAnalysis(value) {
+  const text = stringValue(value);
+  if (!text) {
+    return "";
+  }
+  return normaliseLojbanWord(
+    text.normalize("NFD").replace(/\p{M}+/gu, ""),
+  );
+}
+
 function formatNumber(value) {
   return new Intl.NumberFormat().format(value);
 }
@@ -1847,8 +2344,10 @@ function registerServiceWorker() {
   }
 
   window.addEventListener("load", () => {
-    navigator.serviceWorker.register("/sw.js").catch((error) => {
+    navigator.serviceWorker
+      .register(`${import.meta.env.BASE_URL}sw.js`)
+      .catch((error) => {
       console.error("Service worker registration failed:", error);
-    });
+      });
   });
 }

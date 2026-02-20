@@ -8,7 +8,7 @@
       content="Client-side Lojban dictionary with vector embedding search."
     />
     <meta name="theme-color" content="#f6eee1" />
-    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="manifest" href="%BASE_URL%manifest.webmanifest" />
     <title>Klosis - Lojban Dictionary</title>
   </head>
   <body>
@@ -46,6 +46,13 @@
         </div>
         <div class="progress-row">
           <div class="progress-labels">
+            <span>Embedding model</span>
+            <span id="model-progress-label">Waiting...</span>
+          </div>
+          <progress id="model-progress" max="100" value="0"></progress>
+        </div>
+        <div class="progress-row">
+          <div class="progress-labels">
             <span>Import</span>
             <span id="import-progress-label">0%</span>
           </div>
@@ -62,6 +69,7 @@
             autocomplete="off"
             placeholder="Type an English meaning, gloss, or concept..."
           />
+          <div id="query-rafsi" class="query-rafsi hidden" aria-live="polite"></div>
           <p id="search-meta" class="search-meta">
             Enter a query to search the dictionary.
           </p>

@@ -205,6 +205,23 @@ progress::-moz-progress-bar {
   color: var(--text-secondary);
 }
 
+.query-rafsi {
+  margin-top: 0.62rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 0.55rem;
+  font-size: 0.86rem;
+  color: var(--text-secondary);
+}
+
+.query-rafsi-label {
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: #607273;
+}
+
 .results-wrap {
   min-height: 10rem;
 }
@@ -278,6 +295,10 @@ progress::-moz-progress-bar {
   font-size: 0.95em;
 }
 
+.notes math {
+  font-size: 0.95em;
+}
+
 .notes {
   background: #f8f8f0;
 }
@@ -289,7 +310,18 @@ progress::-moz-progress-bar {
   text-decoration-thickness: 0.08em;
 }
 
+.rafsi-link {
+  color: #0f7f78;
+  text-decoration: underline;
+  text-underline-offset: 0.08em;
+  text-decoration-thickness: 0.08em;
+}
+
 .notes-link:hover {
+  color: #0d6761;
+}
+
+.rafsi-link:hover {
   color: #0d6761;
 }
 
@@ -297,6 +329,34 @@ progress::-moz-progress-bar {
   outline: 2px solid rgba(15, 127, 120, 0.35);
   outline-offset: 1px;
   border-radius: 2px;
+}
+
+.rafsi-link:focus-visible {
+  outline: 2px solid rgba(15, 127, 120, 0.35);
+  outline-offset: 1px;
+  border-radius: 2px;
+}
+
+.rafsi-breakdown-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.32rem 0.68rem;
+}
+
+.rafsi-breakdown-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.32rem;
+}
+
+.rafsi-breakdown-arrow {
+  color: #6f7f80;
+  font-size: 0.82rem;
+}
+
+.chip.rafsi-chip {
+  border-color: #b8d8d2;
+  background: #eef8f5;
 }
 
 .chip-row {

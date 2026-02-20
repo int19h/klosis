@@ -6,6 +6,7 @@ const isolationHeaders = {
 };
 
 export default defineConfig({
+  base: "./",
   server: {
     headers: isolationHeaders,
   },
@@ -13,4 +14,3 @@ export default defineConfig({
     headers: isolationHeaders,
   },
 });
-
