@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      name="description"
+      content="Client-side Lojban dictionary with vector embedding search."
+    />
+    <meta name="theme-color" content="#f6eee1" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <title>Klosis - Lojban Dictionary</title>
+  </head>
+  <body>
+    <main class="app">
+      <header class="app-header">
+        <div>
+          <h1>Klosis</h1>
+          <p>Client-side Lojban dictionary with embedding lookup</p>
+        </div>
+        <button id="update-button" class="button subtle hidden" type="button">
+          Re-download dictionary
+        </button>
+      </header>
+
+      <section id="empty-state" class="panel hidden">
+        <h2>Dictionary is not downloaded yet</h2>
+        <p>
+          Download the English Lensisku export (~10 MB) and import it into your
+          local EntityDB storage for offline-capable vector search.
+        </p>
+        <button id="download-button" class="button primary" type="button">
+          Download dictionary
+        </button>
+      </section>
+
+      <section id="import-state" class="panel hidden">
+        <h2>Importing dictionary</h2>
+        <p id="import-status-text">Preparing import...</p>
+        <div class="progress-row">
+          <div class="progress-labels">
+            <span>Download</span>
+            <span id="download-progress-label">0%</span>
+          </div>
+          <progress id="download-progress" max="100" value="0"></progress>
+        </div>
+        <div class="progress-row">
+          <div class="progress-labels">
+            <span>Import</span>
+            <span id="import-progress-label">0%</span>
+          </div>
+          <progress id="import-progress" max="100" value="0"></progress>
+        </div>
+      </section>
+
+      <section id="search-state" class="hidden">
+        <section class="panel search-panel">
+          <label class="search-label" for="query-input">Search query</label>
+          <input
+            id="query-input"
+            type="text"
+            autocomplete="off"
+            placeholder="Type an English meaning, gloss, or concept..."
+          />
+          <p id="search-meta" class="search-meta">
+            Enter a query to search the dictionary.
+          </p>
+        </section>
+        <section class="results-wrap">
+          <div id="results"></div>
+          <div id="results-sentinel" aria-hidden="true"></div>
+        </section>
+      </section>
+
+      <p id="error-text" class="error hidden" role="alert"></p>
+    </main>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>
+
