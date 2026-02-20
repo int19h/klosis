@@ -1099,8 +1099,10 @@ function normalizeDictionaryEntry(entry) {
     embeddingParts.push(glosses.join("; "));
   }
 
+  const embeddingText = stripDollarMarkup(embeddingParts.join("\n").trim());
+
   return {
-    text: embeddingParts.join("\n").trim() || word || "lojban word",
+    text: embeddingText || word || "lojban word",
     word,
     wordType,
     selmaho,
@@ -1109,6 +1111,13 @@ function normalizeDictionaryEntry(entry) {
     glosses,
     rafsi,
   };
+}
+
+function stripDollarMarkup(text) {
+  if (!text) {
+    return "";
+  }
+  return text.replace(/\$[^$]*\$/g, " ");
 }
 
 function normalizeGlosses(value) {
