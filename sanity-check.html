@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Klosis Backend Sanity Check</title>
+    <link rel="stylesheet" href="/src/sanity-check.css" />
+  </head>
+  <body>
+    <main class="container">
+      <header>
+        <h1>Embedding Backend Sanity Check</h1>
+        <p>
+          Compares embeddings generated with <code>webgpu</code> and
+          <code>wasm</code> directly via Transformers.js (no EntityDB).
+        </p>
+      </header>
+
+      <section class="panel controls">
+        <label>
+          Sample size
+          <input id="sample-size" type="number" min="1" step="1" value="100" />
+        </label>
+        <label>
+          Seed
+          <input id="seed" type="number" step="1" value="1337" />
+        </label>
+        <label>
+          Dtype
+          <select id="dtype">
+            <option value="q4" selected>q4</option>
+            <option value="q8">q8</option>
+            <option value="fp16">fp16</option>
+            <option value="fp32">fp32</option>
+          </select>
+        </label>
+        <button id="run-button" type="button">Run check</button>
+      </section>
+
+      <section class="panel">
+        <h2>Runtime</h2>
+        <p id="runtime"></p>
+      </section>
+
+      <section class="panel">
+        <h2>Status</h2>
+        <pre id="status"></pre>
+      </section>
+
+      <section class="panel">
+        <h2>Summary</h2>
+        <pre id="summary">No results yet.</pre>
+      </section>
+
+      <section class="panel">
+        <h2>Worst Samples</h2>
+        <div class="table-wrap">
+          <table id="worst-table">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Cosine</th>
+                <th>Word</th>
+                <th>Preview</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+
+    <script type="module" src="/src/sanity-check.js"></script>
+  </body>
+</html>
+

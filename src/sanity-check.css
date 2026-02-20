@@ -1,0 +1,135 @@
+:root {
+  color-scheme: light;
+  --bg: #f4f6f8;
+  --panel: #ffffff;
+  --text: #1c2730;
+  --muted: #5a6875;
+  --border: #d9e0e7;
+  --accent: #0a7f7a;
+  --danger: #a8473b;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family:
+    "Avenir Next",
+    "Trebuchet MS",
+    sans-serif;
+}
+
+.container {
+  width: min(1040px, calc(100% - 2rem));
+  margin: 1.25rem auto 2rem;
+}
+
+header h1 {
+  margin: 0 0 0.3rem;
+  font-size: 1.8rem;
+}
+
+header p {
+  margin: 0 0 1rem;
+  color: var(--muted);
+}
+
+.panel {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0.9rem;
+  margin-bottom: 0.75rem;
+}
+
+.panel h2 {
+  margin: 0 0 0.55rem;
+  font-size: 1.06rem;
+}
+
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  align-items: end;
+}
+
+.controls label {
+  display: grid;
+  gap: 0.28rem;
+  min-width: 140px;
+  font-size: 0.9rem;
+}
+
+input,
+select,
+button {
+  font: inherit;
+}
+
+input,
+select {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.42rem 0.5rem;
+  background: #fff;
+}
+
+button {
+  border: 1px solid #08726d;
+  border-radius: 8px;
+  padding: 0.5rem 0.78rem;
+  background: var(--accent);
+  color: #fff;
+  cursor: pointer;
+}
+
+button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+pre {
+  margin: 0;
+  white-space: pre-wrap;
+  background: #f8fafb;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.65rem;
+  font-size: 0.84rem;
+}
+
+.error {
+  color: var(--danger);
+}
+
+.table-wrap {
+  overflow-x: auto;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.86rem;
+}
+
+th,
+td {
+  text-align: left;
+  border-top: 1px solid var(--border);
+  padding: 0.45rem 0.4rem;
+  vertical-align: top;
+}
+
+th {
+  border-top: 0;
+  color: var(--muted);
+  font-weight: 700;
+}
+
