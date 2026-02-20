@@ -9,7 +9,8 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "@huggingface/transformers": "^3.8.1"
+    "@huggingface/transformers": "^3.8.1",
+    "mathjax": "^4.1.1"
   },
   "devDependencies": {
     "vite": "^6.2.0"

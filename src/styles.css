@@ -274,8 +274,29 @@ progress::-moz-progress-bar {
   background: #fbfaf5;
 }
 
+.definition math {
+  font-size: 0.95em;
+}
+
 .notes {
   background: #f8f8f0;
+}
+
+.notes-link {
+  color: #0f7f78;
+  text-decoration: underline;
+  text-underline-offset: 0.1em;
+  text-decoration-thickness: 0.08em;
+}
+
+.notes-link:hover {
+  color: #0d6761;
+}
+
+.notes-link:focus-visible {
+  outline: 2px solid rgba(15, 127, 120, 0.35);
+  outline-offset: 1px;
+  border-radius: 2px;
 }
 
 .chip-row {
@@ -356,4 +377,3 @@ progress::-moz-progress-bar {
     transform: translateY(0);
   }
 }
-

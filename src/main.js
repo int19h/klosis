@@ -8,15 +8,16 @@ import ortWasmThreadedWasmUrl from "./ort/ort-wasm-simd-threaded.jsep.wasm?url";
 
 const DICTIONARY_URL = "https://lensisku.lojban.org/api/export/cached/en/json";
 
-const DB_NAME = "KlosisVectorStoreV2";
+const DB_NAME = "KlosisVectorStoreV3";
 const DB_VERSION = 1;
 const DB_META_STORE = "meta";
-const DB_CHUNK_STORE = "chunks";
+const DB_ENTRY_STORE = "entries";
 const DICTIONARY_META_KEY = "dictionary";
 
 const EMBEDDING_MODEL = "onnx-community/embeddinggemma-300m-ONNX";
 const EMBEDDING_DTYPE = "q4";
 const EMBEDDING_DEVICE = "wasm";
+const EMBEDDING_SCHEMA_VERSION = 1;
 const RETRIEVAL_QUERY_PREFIX = "task: search result | query: ";
 const RETRIEVAL_DOCUMENT_PREFIX = "title: {title} | text: {text}";
 
@@ -28,8 +29,10 @@ const USE_WASM_PROXY = false;
 const PAGE_SIZE = 20;
 const PRELOAD_PAGES = 3;
 const SEARCH_DEBOUNCE_MS = 350;
+const SEARCH_QUERY_PARAM = "q";
 
 let embeddingPipelinePromise = null;
+let mathJaxReadyPromise = null;
 
 const elements = {
   emptyState: document.getElementById("empty-state"),
@@ -86,9 +89,15 @@ async function bootstrap() {
   configureTransformers();
   registerServiceWorker();
   bindEvents();
+  restoreQueryFromUrl();
+  window.addEventListener("popstate", handlePopState);
+  void ensureMathJaxReady();
   await ensureVectorDb();
   sentinelObserver.observe(elements.sentinel);
   await refreshDictionaryState();
+  if (elements.queryInput.value.trim().length > 0) {
+    await runSearch();
+  }
 }
 
 function makeEmptyCorpus() {
@@ -256,8 +265,8 @@ function openVectorDb() {
       if (!db.objectStoreNames.contains(DB_META_STORE)) {
         db.createObjectStore(DB_META_STORE, { keyPath: "key" });
       }
-      if (!db.objectStoreNames.contains(DB_CHUNK_STORE)) {
-        db.createObjectStore(DB_CHUNK_STORE, { keyPath: "id" });
+      if (!db.objectStoreNames.contains(DB_ENTRY_STORE)) {
+        db.createObjectStore(DB_ENTRY_STORE, { keyPath: "id" });
       }
     };
 
@@ -304,6 +313,18 @@ function transactionToPromise(tx, fallbackMessage) {
   });
 }
 
+function getCurrentEmbeddingConfigSignature() {
+  return [
+    `schema:${EMBEDDING_SCHEMA_VERSION}`,
+    `model:${EMBEDDING_MODEL}`,
+    `dtype:${EMBEDDING_DTYPE}`,
+    `device:${EMBEDDING_DEVICE}`,
+    `documentPrefix:${RETRIEVAL_DOCUMENT_PREFIX}`,
+    "documentFields:definition+glosses+title",
+    "documentCleanup:stripDollarMarkup-v1",
+  ].join("|");
+}
+
 async function readDictionaryMetadataFromDb() {
   const db = await ensureVectorDb();
   const tx = db.transaction(DB_META_STORE, "readonly");
@@ -319,7 +340,7 @@ async function readDictionaryMetadataFromDb() {
 
   const entryCount = Number(raw.entryCount || 0);
   const vectorDim = Number(raw.vectorDim || 0);
-  const chunkCount = Number(raw.chunkCount || 0);
+  const embeddingSchemaVersion = Number(raw.embeddingSchemaVersion || 0);
 
   if (!Number.isFinite(entryCount) || entryCount < 0) {
     return null;
@@ -330,7 +351,11 @@ async function readDictionaryMetadataFromDb() {
     importedAt: stringValue(raw.importedAt),
     entryCount,
     vectorDim,
-    chunkCount,
+    embeddingSchemaVersion:
+      Number.isFinite(embeddingSchemaVersion) && embeddingSchemaVersion >= 0
+        ? embeddingSchemaVersion
+        : 0,
+    embeddingConfigSignature: stringValue(raw.embeddingConfigSignature),
     source: stringValue(raw.source),
     model: stringValue(raw.model),
     dtype: stringValue(raw.dtype),
@@ -346,7 +371,8 @@ async function writeDictionaryMetadataToDb(metadata) {
     importedAt: metadata.importedAt,
     entryCount: metadata.entryCount,
     vectorDim: metadata.vectorDim,
-    chunkCount: metadata.chunkCount,
+    embeddingSchemaVersion: metadata.embeddingSchemaVersion,
+    embeddingConfigSignature: metadata.embeddingConfigSignature,
     source: metadata.source,
     model: metadata.model,
     dtype: metadata.dtype,
@@ -355,30 +381,178 @@ async function writeDictionaryMetadataToDb(metadata) {
   await transactionToPromise(tx, "Could not persist dictionary metadata.");
 }
 
-async function clearDictionaryDataInDb() {
+async function readExistingEntryIndex() {
   const db = await ensureVectorDb();
-  const tx = db.transaction([DB_META_STORE, DB_CHUNK_STORE], "readwrite");
-  tx.objectStore(DB_META_STORE).clear();
-  tx.objectStore(DB_CHUNK_STORE).clear();
-  await transactionToPromise(tx, "Could not reset local dictionary data.");
+  const tx = db.transaction(DB_ENTRY_STORE, "readonly");
+  const store = tx.objectStore(DB_ENTRY_STORE);
+  const map = new Map();
+  let vectorDim = 0;
+
+  await iterateObjectStore(store, (record) => {
+    if (!record || typeof record !== "object") {
+      return;
+    }
+
+    const id = stringValue(record.id);
+    if (!id) {
+      return;
+    }
+
+    const hasVector = hasStoredVector(record.vector);
+    if (vectorDim <= 0 && hasVector) {
+      const vectorLength = toFloat32Array(record.vector).length;
+      if (vectorLength > 0) {
+        vectorDim = vectorLength;
+      }
+    }
+
+    map.set(id, {
+      hasVector,
+      embeddingHash: stringValue(record.embeddingHash),
+      entryHash: stringValue(record.entryHash),
+      embeddingConfigSignature: stringValue(record.embeddingConfigSignature),
+    });
+  });
+
+  await transactionToPromise(tx, "Could not read local entry index.");
+  return { map, vectorDim };
 }
 
-async function writeDictionaryChunkToDb(chunkId, vectorDim, entries, vectorsBuffer) {
+async function upsertEmbeddedEntriesBatch(embedBatch, matrix, currentSignature) {
+  if (!Array.isArray(embedBatch) || embedBatch.length === 0) {
+    return;
+  }
+
+  if (matrix.rows !== embedBatch.length) {
+    throw new Error(
+      `Embedding batch mismatch: expected ${embedBatch.length}, got ${matrix.rows}.`,
+    );
+  }
+
   const db = await ensureVectorDb();
-  const tx = db.transaction(DB_CHUNK_STORE, "readwrite");
-  tx.objectStore(DB_CHUNK_STORE).put({
-    id: chunkId,
-    dim: vectorDim,
-    count: entries.length,
-    entries,
-    vectors: vectorsBuffer,
-  });
-  await transactionToPromise(tx, `Could not write chunk ${chunkId}.`);
+  const tx = db.transaction(DB_ENTRY_STORE, "readwrite");
+  const store = tx.objectStore(DB_ENTRY_STORE);
+
+  for (let i = 0; i < embedBatch.length; i += 1) {
+    const item = embedBatch[i];
+    const start = i * matrix.dim;
+    const end = start + matrix.dim;
+    const vectorSlice = matrix.vectors.subarray(start, end);
+    const vectorCopy = new Float32Array(matrix.dim);
+    vectorCopy.set(vectorSlice);
+
+    store.put(
+      buildStoredEntryRecord(
+        item.entry,
+        vectorCopy.buffer,
+        item.embeddingHash,
+        item.entryHash,
+        currentSignature,
+      ),
+    );
+  }
+
+  await transactionToPromise(tx, "Could not write embedded entries.");
+}
+
+async function applyMetadataUpdatesWithoutEmbedding(
+  metadataUpdates,
+  currentSignature,
+  existingIndexMap,
+) {
+  if (!Array.isArray(metadataUpdates) || metadataUpdates.length === 0) {
+    return;
+  }
+
+  const db = await ensureVectorDb();
+  const tx = db.transaction(DB_ENTRY_STORE, "readwrite");
+  const store = tx.objectStore(DB_ENTRY_STORE);
+
+  for (const update of metadataUpdates) {
+    const existingRecord = await requestToPromise(
+      store.get(update.entry.id),
+      `Could not read existing entry ${update.entry.id}.`,
+    );
+    if (!existingRecord || !hasStoredVector(existingRecord.vector)) {
+      continue;
+    }
+
+    store.put(
+      buildStoredEntryRecord(
+        update.entry,
+        existingRecord.vector,
+        update.embeddingHash,
+        update.entryHash,
+        currentSignature,
+      ),
+    );
+
+    existingIndexMap.set(update.entry.id, {
+      hasVector: true,
+      embeddingHash: update.embeddingHash,
+      entryHash: update.entryHash,
+      embeddingConfigSignature: currentSignature,
+    });
+  }
+
+  await transactionToPromise(tx, "Could not update local entry metadata.");
+}
+
+async function deleteEntriesById(ids) {
+  if (!Array.isArray(ids) || ids.length === 0) {
+    return;
+  }
+
+  const db = await ensureVectorDb();
+  const tx = db.transaction(DB_ENTRY_STORE, "readwrite");
+  const store = tx.objectStore(DB_ENTRY_STORE);
+
+  for (const id of ids) {
+    store.delete(id);
+  }
+
+  await transactionToPromise(tx, "Could not delete removed dictionary entries.");
+}
+
+async function countStoredEntriesInDb() {
+  const db = await ensureVectorDb();
+  const tx = db.transaction(DB_ENTRY_STORE, "readonly");
+  const count = await requestToPromise(
+    tx.objectStore(DB_ENTRY_STORE).count(),
+    "Could not count local dictionary entries.",
+  );
+  await transactionToPromise(tx, "Could not finish counting local dictionary entries.");
+  return Number(count || 0);
+}
+
+function buildStoredEntryRecord(
+  entry,
+  vector,
+  embeddingHash,
+  entryHash,
+  currentSignature,
+) {
+  return {
+    id: entry.id,
+    word: entry.word,
+    wordType: entry.wordType,
+    selmaho: entry.selmaho,
+    score: entry.score,
+    definition: entry.definition,
+    notes: entry.notes,
+    glosses: entry.glosses,
+    rafsi: entry.rafsi,
+    vector,
+    embeddingHash,
+    entryHash,
+    embeddingConfigSignature: currentSignature,
+  };
 }
 
 async function refreshDictionaryState() {
   state.dictionaryMetadata = await readDictionaryMetadataFromDb();
-  state.dictionaryCount = Number(state.dictionaryMetadata?.entryCount || 0);
+  const storedCount = await countStoredEntriesInDb();
+  state.dictionaryCount = storedCount;
   toggleButtons();
 
   if (state.dictionaryCount === 0) {
@@ -391,7 +565,13 @@ async function refreshDictionaryState() {
   }
 
   setMode("search");
-  showImportSummary(state.dictionaryMetadata);
+  const metadata = state.dictionaryMetadata
+    ? {
+        ...state.dictionaryMetadata,
+        entryCount: state.dictionaryCount,
+      }
+    : null;
+  showImportSummary(metadata);
 }
 
 async function importDictionary() {
@@ -417,16 +597,36 @@ async function importDictionary() {
       `Downloaded ${formatNumber(dictionary.length)} entries. Preparing local database...`,
     );
 
-    await clearDictionaryDataInDb();
     clearCorpusCache();
     clearSearchResults();
 
+    const currentSignature = getCurrentEmbeddingConfigSignature();
+    const existingIndex = await readExistingEntryIndex();
+    const previousSignature = stringValue(
+      state.dictionaryMetadata?.embeddingConfigSignature,
+    );
+    const signatureChanged =
+      previousSignature.length > 0 && previousSignature !== currentSignature;
+    let vectorDim =
+      signatureChanged
+        ? 0
+        : Number(state.dictionaryMetadata?.vectorDim || 0) ||
+          Number(existingIndex.vectorDim || 0);
+
     if (dictionary.length === 0) {
+      const allExistingIds = Array.from(existingIndex.map.keys());
+      if (allExistingIds.length > 0) {
+        setImportStatus(
+          `Dictionary source is empty. Removing ${formatNumber(allExistingIds.length)} local entries...`,
+        );
+        await deleteEntriesById(allExistingIds);
+      }
       const metadata = {
         importedAt: new Date().toISOString(),
         entryCount: 0,
         vectorDim: 0,
-        chunkCount: 0,
+        embeddingSchemaVersion: EMBEDDING_SCHEMA_VERSION,
+        embeddingConfigSignature: currentSignature,
         source: DICTIONARY_URL,
         model: EMBEDDING_MODEL,
         dtype: EMBEDDING_DTYPE,
@@ -439,76 +639,95 @@ async function importDictionary() {
     }
 
     setImportProgress(0, dictionary.length);
-    setImportStatus("Generating embeddings and importing entries...");
+    setImportStatus("Merging with local dictionary and generating embeddings...");
 
-    const inMemoryEntries = new Array(dictionary.length);
-    let inMemoryVectors = null;
-    let vectorDim = 0;
-    let imported = 0;
-    let chunkId = 0;
+    const sourceIds = new Set();
+    const pendingMetadataUpdates = [];
+    let processed = 0;
+    let reused = 0;
+    let reembedded = 0;
+    let metadataOnly = 0;
+    let added = 0;
     let lastUiRefresh = performance.now();
 
     for (let start = 0; start < dictionary.length; start += IMPORT_EMBED_BATCH_SIZE) {
       const batch = dictionary.slice(start, start + IMPORT_EMBED_BATCH_SIZE);
       const entries = batch.map((rawEntry) => normalizeDictionaryEntry(rawEntry));
-      const embeddingInputs = entries.map((entry) =>
-        buildRetrievalDocumentInput(entry.text, entry.word),
-      );
 
-      const matrix = await embedTexts(embeddingInputs);
-      if (matrix.rows !== entries.length) {
-        throw new Error(
-          `Embedding batch mismatch: expected ${entries.length}, got ${matrix.rows}.`,
-        );
+      const embedBatch = [];
+      for (const entry of entries) {
+        sourceIds.add(entry.id);
+
+        const embeddingInput = buildRetrievalDocumentInput(entry.text, entry.word);
+        const embeddingHash = hashString(embeddingInput);
+        const entryHash = buildEntryMetadataHash(entry);
+        const existing = existingIndex.map.get(entry.id);
+
+        const needsEmbedding =
+          !existing ||
+          !existing.hasVector ||
+          existing.embeddingHash !== embeddingHash ||
+          existing.embeddingConfigSignature !== currentSignature;
+
+        if (needsEmbedding) {
+          embedBatch.push({
+            entry,
+            embeddingInput,
+            embeddingHash,
+            entryHash,
+          });
+          if (!existing) {
+            added += 1;
+          }
+          continue;
+        }
+
+        if (existing.entryHash !== entryHash) {
+          pendingMetadataUpdates.push({
+            entry,
+            embeddingHash,
+            entryHash,
+          });
+          metadataOnly += 1;
+        } else {
+          reused += 1;
+        }
       }
 
-      if (vectorDim === 0) {
-        vectorDim = matrix.dim;
-        inMemoryVectors = new Float32Array(dictionary.length * vectorDim);
-      } else if (matrix.dim !== vectorDim) {
-        throw new Error(
-          `Embedding dimension mismatch: expected ${vectorDim}, got ${matrix.dim}.`,
-        );
+      if (embedBatch.length > 0) {
+        const embeddingInputs = embedBatch.map((item) => item.embeddingInput);
+        const matrix = await embedTexts(embeddingInputs);
+
+        if (vectorDim === 0) {
+          vectorDim = matrix.dim;
+        } else if (matrix.dim !== vectorDim) {
+          throw new Error(
+            `Embedding dimension mismatch: expected ${vectorDim}, got ${matrix.dim}.`,
+          );
+        }
+
+        await upsertEmbeddedEntriesBatch(embedBatch, matrix, currentSignature);
+        reembedded += embedBatch.length;
+
+        for (const item of embedBatch) {
+          existingIndex.map.set(item.entry.id, {
+            hasVector: true,
+            embeddingHash: item.embeddingHash,
+            entryHash: item.entryHash,
+            embeddingConfigSignature: currentSignature,
+          });
+        }
       }
 
-      const batchVectors =
-        matrix.vectors instanceof Float32Array
-          ? matrix.vectors
-          : Float32Array.from(matrix.vectors);
-
-      if (batchVectors.length !== entries.length * vectorDim) {
-        throw new Error(
-          `Unexpected vector payload size: expected ${entries.length * vectorDim}, got ${batchVectors.length}.`,
-        );
-      }
-
-      const batchBufferCopy = new Float32Array(batchVectors);
-      await writeDictionaryChunkToDb(
-        chunkId,
-        vectorDim,
-        entries,
-        batchBufferCopy.buffer,
-      );
-
-      if (!inMemoryVectors) {
-        throw new Error("Internal error: vector matrix was not initialized.");
-      }
-
-      inMemoryVectors.set(batchVectors, imported * vectorDim);
-      for (let i = 0; i < entries.length; i += 1) {
-        inMemoryEntries[imported + i] = entries[i];
-      }
-
-      imported += entries.length;
-      chunkId += 1;
+      processed += entries.length;
 
       if (
-        imported === dictionary.length ||
+        processed === dictionary.length ||
         performance.now() - lastUiRefresh > 100
       ) {
-        setImportProgress(imported, dictionary.length);
+        setImportProgress(processed, dictionary.length);
         setImportStatus(
-          `Importing entries: ${formatNumber(imported)} / ${formatNumber(dictionary.length)}`,
+          `Merging entries: ${formatNumber(processed)} / ${formatNumber(dictionary.length)} (${formatNumber(reembedded)} re-embedded, ${formatNumber(reused)} reused)`,
         );
         lastUiRefresh = performance.now();
       }
@@ -516,11 +735,44 @@ async function importDictionary() {
       await delay(0);
     }
 
+    if (pendingMetadataUpdates.length > 0) {
+      setImportStatus(
+        `Updating ${formatNumber(pendingMetadataUpdates.length)} entries without re-embedding...`,
+      );
+      await applyMetadataUpdatesWithoutEmbedding(
+        pendingMetadataUpdates,
+        currentSignature,
+        existingIndex.map,
+      );
+    }
+
+    const removedIds = [];
+    for (const existingId of existingIndex.map.keys()) {
+      if (!sourceIds.has(existingId)) {
+        removedIds.push(existingId);
+      }
+    }
+    if (removedIds.length > 0) {
+      setImportStatus(
+        `Removing ${formatNumber(removedIds.length)} entries no longer in source...`,
+      );
+      await deleteEntriesById(removedIds);
+    }
+
+    const finalEntryCount = sourceIds.size;
+    if (finalEntryCount > 0 && vectorDim <= 0) {
+      vectorDim = Number(existingIndex.vectorDim || 0);
+    }
+    if (finalEntryCount > 0 && vectorDim <= 0) {
+      throw new Error("Could not determine embedding dimension for merged dictionary.");
+    }
+
     const metadata = {
       importedAt: new Date().toISOString(),
-      entryCount: dictionary.length,
+      entryCount: finalEntryCount,
       vectorDim,
-      chunkCount: chunkId,
+      embeddingSchemaVersion: EMBEDDING_SCHEMA_VERSION,
+      embeddingConfigSignature: currentSignature,
       source: DICTIONARY_URL,
       model: EMBEDDING_MODEL,
       dtype: EMBEDDING_DTYPE,
@@ -531,15 +783,12 @@ async function importDictionary() {
 
     state.dictionaryMetadata = metadata;
     state.dictionaryCount = metadata.entryCount;
-    state.corpus = {
-      loaded: true,
-      importedAt: metadata.importedAt,
-      vectorDim,
-      entries: inMemoryEntries,
-      vectors: inMemoryVectors,
-    };
+    clearCorpusCache();
 
-    setImportStatus(`Import complete: ${formatNumber(dictionary.length)} entries.`);
+    setImportProgress(dictionary.length, dictionary.length);
+    setImportStatus(
+      `Import complete: ${formatNumber(finalEntryCount)} entries (${formatNumber(reembedded)} re-embedded, ${formatNumber(metadataOnly)} metadata-only, ${formatNumber(reused)} reused, ${formatNumber(removedIds.length)} removed, ${formatNumber(added)} added).`,
+    );
     await refreshDictionaryState();
 
     if (state.currentQuery.trim().length > 0) {
@@ -556,8 +805,15 @@ async function importDictionary() {
 }
 
 async function ensureCorpusLoaded() {
-  const metadata = state.dictionaryMetadata ?? (await readDictionaryMetadataFromDb());
-  if (!metadata || metadata.entryCount === 0) {
+  const metadata =
+    state.dictionaryMetadata ??
+    (await readDictionaryMetadataFromDb()) ?? {
+      importedAt: "",
+      vectorDim: 0,
+    };
+  const entryCount = state.dictionaryCount;
+
+  if (entryCount === 0) {
     clearCorpusCache();
     return;
   }
@@ -565,7 +821,7 @@ async function ensureCorpusLoaded() {
   if (
     state.corpus.loaded &&
     state.corpus.importedAt === metadata.importedAt &&
-    state.corpus.entries.length === metadata.entryCount &&
+    state.corpus.entries.length === entryCount &&
     state.corpus.vectorDim === metadata.vectorDim
   ) {
     return;
@@ -574,7 +830,7 @@ async function ensureCorpusLoaded() {
   if (!state.corpusLoadPromise) {
     state.corpusLoadPromise = (async () => {
       elements.searchMeta.textContent =
-        `Loading ${formatNumber(metadata.entryCount)} entries from local storage...`;
+        `Loading ${formatNumber(entryCount)} entries from local storage...`;
       const corpus = await readDictionaryCorpusFromDb(metadata);
       state.corpus = corpus;
     })().finally(() => {
@@ -586,62 +842,61 @@ async function ensureCorpusLoaded() {
 }
 
 async function readDictionaryCorpusFromDb(metadata) {
-  const entryCount = Number(metadata.entryCount || 0);
-  const vectorDim = Number(metadata.vectorDim || 0);
+  const metadataVectorDim = Number(metadata.vectorDim || 0);
+  const entries = [];
+  const vectorChunks = [];
+  let vectorDim = metadataVectorDim > 0 ? metadataVectorDim : 0;
 
-  if (entryCount <= 0 || vectorDim <= 0) {
+  const db = await ensureVectorDb();
+  const tx = db.transaction(DB_ENTRY_STORE, "readonly");
+  const store = tx.objectStore(DB_ENTRY_STORE);
+
+  await iterateObjectStore(store, (record) => {
+    if (!record || typeof record !== "object") {
+      return;
+    }
+
+    const id = stringValue(record.id);
+    if (!id) {
+      return;
+    }
+
+    const vector = toFloat32Array(record.vector);
+    if (vectorDim === 0) {
+      vectorDim = vector.length;
+    }
+
+    if (vector.length !== vectorDim) {
+      throw new Error(
+        `Stored vector dimension mismatch for "${id}": expected ${vectorDim}, got ${vector.length}.`,
+      );
+    }
+    if (vector.length === 0) {
+      return;
+    }
+
+    vectorChunks.push(vector);
+    entries.push({
+      id,
+      word: stringValue(record.word),
+      wordType: stringValue(record.wordType),
+      selmaho: stringValue(record.selmaho),
+      score: normalizeDictionaryScore(record.score),
+      definition: stringValue(record.definition),
+      notes: stringValue(record.notes),
+      glosses: normalizeGlosses(record.glosses),
+      rafsi: normalizeRafsi(record.rafsi),
+    });
+  });
+
+  await transactionToPromise(tx, "Could not finish loading dictionary entries.");
+  if (entries.length === 0 || vectorDim <= 0) {
     return makeEmptyCorpus();
   }
 
-  const entries = new Array(entryCount);
-  const vectors = new Float32Array(entryCount * vectorDim);
-  let loadedEntries = 0;
-
-  const db = await ensureVectorDb();
-  const tx = db.transaction(DB_CHUNK_STORE, "readonly");
-  const store = tx.objectStore(DB_CHUNK_STORE);
-
-  await iterateObjectStore(store, (chunk) => {
-    if (!chunk || typeof chunk !== "object") {
-      return;
-    }
-
-    const chunkEntries = Array.isArray(chunk.entries) ? chunk.entries : [];
-    const chunkCount = Number(chunk.count || chunkEntries.length);
-    const chunkDim = Number(chunk.dim || vectorDim);
-
-    if (chunkCount <= 0) {
-      return;
-    }
-    if (chunkDim !== vectorDim) {
-      throw new Error(
-        `Stored vector dimension mismatch: expected ${vectorDim}, got ${chunkDim}.`,
-      );
-    }
-
-    const chunkVectors = toFloat32Array(chunk.vectors);
-    if (chunkVectors.length !== chunkCount * vectorDim) {
-      throw new Error(
-        `Corrupt chunk data: expected ${chunkCount * vectorDim} floats, got ${chunkVectors.length}.`,
-      );
-    }
-    if (loadedEntries + chunkCount > entryCount) {
-      throw new Error("Stored chunk data exceeds declared dictionary size.");
-    }
-
-    vectors.set(chunkVectors, loadedEntries * vectorDim);
-    for (let i = 0; i < chunkCount; i += 1) {
-      entries[loadedEntries + i] = chunkEntries[i] ?? {};
-    }
-    loadedEntries += chunkCount;
-  });
-
-  await transactionToPromise(tx, "Could not finish loading dictionary chunks.");
-
-  if (loadedEntries !== entryCount) {
-    throw new Error(
-      `Incomplete local dictionary data: expected ${entryCount} entries, loaded ${loadedEntries}.`,
-    );
+  const vectors = new Float32Array(entries.length * vectorDim);
+  for (let i = 0; i < vectorChunks.length; i += 1) {
+    vectors.set(vectorChunks[i], i * vectorDim);
   }
 
   return {
@@ -698,18 +953,42 @@ function toFloat32Array(value) {
   return new Float32Array(0);
 }
 
+function hasStoredVector(value) {
+  if (value instanceof Float32Array) {
+    return value.length > 0;
+  }
+  if (value instanceof ArrayBuffer) {
+    return value.byteLength > 0;
+  }
+  if (ArrayBuffer.isView(value)) {
+    return value.byteLength > 0;
+  }
+  if (Array.isArray(value)) {
+    return value.length > 0;
+  }
+  return false;
+}
+
 async function runSearch() {
+  const query = elements.queryInput.value.trim();
+  state.currentQuery = query;
+  syncQueryToUrl(query);
+  clearError();
+
   if (state.importInProgress || state.dictionaryCount === 0) {
     return;
   }
 
-  const query = elements.queryInput.value.trim();
-  state.currentQuery = query;
-  clearError();
-
   if (query.length === 0) {
     clearSearchResults();
-    showImportSummary(state.dictionaryMetadata);
+    showImportSummary(
+      state.dictionaryMetadata
+        ? {
+            ...state.dictionaryMetadata,
+            entryCount: state.dictionaryCount,
+          }
+        : null,
+    );
     return;
   }
 
@@ -732,6 +1011,7 @@ async function runSearch() {
       return;
     }
 
+    const mathJaxPromise = ensureMathJaxReady();
     elements.searchMeta.textContent = "Embedding query...";
     const queryEmbedding = await embedQueryText(query);
     if (token !== state.searchToken) {
@@ -740,6 +1020,11 @@ async function runSearch() {
 
     const ranking = await scoreAndRankCorpus(queryEmbedding, token);
     if (!ranking || token !== state.searchToken) {
+      return;
+    }
+
+    await mathJaxPromise;
+    if (token !== state.searchToken) {
       return;
     }
 
@@ -843,8 +1128,8 @@ function renderNextResultBatch(batchSize) {
   for (let rank = start; rank < end; rank += 1) {
     const entryIndex = state.resultOrder[rank];
     const entry = state.corpus.entries[entryIndex] ?? {};
-    const score = state.resultScores ? state.resultScores[entryIndex] : null;
-    const card = buildResultCard(entry, score, rank);
+    const similarity = state.resultScores ? state.resultScores[entryIndex] : null;
+    const card = buildResultCard(entry, similarity, rank);
     fragment.append(card);
   }
 
@@ -853,7 +1138,7 @@ function renderNextResultBatch(batchSize) {
   updateSearchMeta();
 }
 
-function buildResultCard(entry, score, index) {
+function buildResultCard(entry, similarity, index) {
   const card = document.createElement("article");
   card.className = "result-card";
   card.style.setProperty("--card-delay", `${(index % 8) * 16}ms`);
@@ -876,8 +1161,14 @@ function buildResultCard(entry, score, index) {
     tags.append(makeTag("selma'o", selmaho));
   }
 
-  if (typeof score === "number" && Number.isFinite(score)) {
-    tags.append(makeTag("score", score.toFixed(4)));
+  const dictionaryScore = formatDictionaryScore(entry.score);
+  if (dictionaryScore) {
+    tags.append(makeTag("score", dictionaryScore));
+  }
+
+  const similarityPercentage = formatSimilarityPercentage(similarity);
+  if (similarityPercentage) {
+    tags.append(makeTag("similarity", similarityPercentage));
   }
 
   header.append(tags);
@@ -902,7 +1193,7 @@ function buildResultCard(entry, score, index) {
     card.append(sectionTitle("Definition"));
     const definitionBlock = document.createElement("p");
     definitionBlock.className = "block definition";
-    definitionBlock.textContent = definition;
+    appendDefinitionContent(definitionBlock, definition);
     card.append(definitionBlock);
   }
 
@@ -925,11 +1216,148 @@ function buildResultCard(entry, score, index) {
     card.append(sectionTitle("Notes"));
     const notesBlock = document.createElement("p");
     notesBlock.className = "block notes";
-    notesBlock.textContent = notes;
+    appendNotesContent(notesBlock, notes);
     card.append(notesBlock);
   }
 
   return card;
+}
+
+function appendDefinitionContent(container, definitionText) {
+  const segments = splitDollarMathSegments(definitionText);
+  const hasMath = segments.some((segment) => segment.type === "math");
+  if (!hasMath) {
+    container.textContent = definitionText;
+    return;
+  }
+
+  for (const segment of segments) {
+    if (segment.type === "text") {
+      if (segment.value.length > 0) {
+        container.append(document.createTextNode(segment.value));
+      }
+      continue;
+    }
+
+    container.append(createInlineMathNode(segment.value));
+  }
+}
+
+function splitDollarMathSegments(text) {
+  const segments = [];
+  const regex = /\$([^$]*)\$/g;
+  let lastIndex = 0;
+
+  while (true) {
+    const match = regex.exec(text);
+    if (!match) {
+      break;
+    }
+
+    if (match.index > lastIndex) {
+      segments.push({
+        type: "text",
+        value: text.slice(lastIndex, match.index),
+      });
+    }
+
+    segments.push({
+      type: "math",
+      value: match[1] ?? "",
+    });
+    lastIndex = match.index + match[0].length;
+  }
+
+  if (lastIndex < text.length) {
+    segments.push({
+      type: "text",
+      value: text.slice(lastIndex),
+    });
+  }
+
+  return segments.length > 0
+    ? segments
+    : [{ type: "text", value: text }];
+}
+
+function createInlineMathNode(texSource) {
+  const tex = stringValue(texSource);
+  if (!tex) {
+    return document.createTextNode(" ");
+  }
+
+  const mathJax = globalThis.MathJax;
+  if (!mathJax || typeof mathJax.tex2mml !== "function") {
+    return document.createTextNode(`$${texSource}$`);
+  }
+
+  try {
+    const mml = mathJax.tex2mml(tex, { display: false });
+    const template = document.createElement("template");
+    template.innerHTML = mml.trim();
+    const mathNode = template.content.firstElementChild;
+    return mathNode ?? document.createTextNode(`$${texSource}$`);
+  } catch {
+    return document.createTextNode(`$${texSource}$`);
+  }
+}
+
+function appendNotesContent(container, notesText) {
+  const regex = /\{([^{}]+)\}/g;
+  let lastIndex = 0;
+  let matched = false;
+
+  while (true) {
+    const match = regex.exec(notesText);
+    if (!match) {
+      break;
+    }
+
+    matched = true;
+    if (match.index > lastIndex) {
+      container.append(document.createTextNode(notesText.slice(lastIndex, match.index)));
+    }
+
+    const linkedWord = stringValue(match[1]);
+    if (linkedWord) {
+      container.append(createNoteWordLink(linkedWord));
+    } else {
+      container.append(document.createTextNode(match[0]));
+    }
+
+    lastIndex = match.index + match[0].length;
+  }
+
+  if (!matched) {
+    container.textContent = notesText;
+    return;
+  }
+
+  if (lastIndex < notesText.length) {
+    container.append(document.createTextNode(notesText.slice(lastIndex)));
+  }
+}
+
+function createNoteWordLink(word) {
+  const link = document.createElement("a");
+  link.className = "notes-link";
+  link.href = buildSearchUrl(word);
+  link.textContent = word;
+  link.addEventListener("click", (event) => {
+    if (
+      event.defaultPrevented ||
+      event.button !== 0 ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.shiftKey ||
+      event.altKey
+    ) {
+      return;
+    }
+    event.preventDefault();
+    setSearchQuery(word, true);
+  });
+  return link;
 }
 
 function makeTag(label, value) {
@@ -983,8 +1411,70 @@ function showImportSummary(metadata) {
         minute: "2-digit",
       }).format(importedAt);
 
+  const currentSignature = getCurrentEmbeddingConfigSignature();
+  const signatureOutdated =
+    metadata.embeddingConfigSignature &&
+    metadata.embeddingConfigSignature !== currentSignature;
+
+  const suffix = signatureOutdated
+    ? " Embedding configuration changed since this import. Re-download to refresh stale vectors."
+    : "";
+
   elements.searchMeta.textContent =
-    `Dictionary ready: ${formatNumber(metadata.entryCount)} entries imported on ${timestamp}.`;
+    `Dictionary ready: ${formatNumber(metadata.entryCount)} entries imported on ${timestamp}.${suffix}`;
+}
+
+function restoreQueryFromUrl() {
+  const query = readQueryFromUrl();
+  elements.queryInput.value = query;
+  state.currentQuery = query;
+}
+
+function readQueryFromUrl() {
+  const searchParams = new URLSearchParams(window.location.search);
+  return stringValue(searchParams.get(SEARCH_QUERY_PARAM));
+}
+
+function buildSearchUrl(query) {
+  const url = new URL(window.location.href);
+  if (query) {
+    url.searchParams.set(SEARCH_QUERY_PARAM, query);
+  } else {
+    url.searchParams.delete(SEARCH_QUERY_PARAM);
+  }
+  return `${url.pathname}${url.search}${url.hash}`;
+}
+
+function syncQueryToUrl(query, pushHistory = false) {
+  const nextUrl = buildSearchUrl(query);
+  const currentUrl =
+    `${window.location.pathname}${window.location.search}${window.location.hash}`;
+  if (nextUrl === currentUrl) {
+    return;
+  }
+
+  if (pushHistory) {
+    history.pushState(null, "", nextUrl);
+  } else {
+    history.replaceState(null, "", nextUrl);
+  }
+}
+
+function setSearchQuery(query, pushHistory = false) {
+  const normalized = stringValue(query);
+  elements.queryInput.value = normalized;
+  state.currentQuery = normalized;
+  syncQueryToUrl(normalized, pushHistory);
+  void runSearch();
+}
+
+function handlePopState() {
+  const query = readQueryFromUrl();
+  if (elements.queryInput.value !== query) {
+    elements.queryInput.value = query;
+  }
+  state.currentQuery = query;
+  void runSearch();
 }
 
 function setMode(mode) {
@@ -1084,8 +1574,10 @@ async function downloadDictionaryJson(progressCallback) {
 
 function normalizeDictionaryEntry(entry) {
   const word = stringValue(entry.word);
+  const definitionId = stringValue(entry.definition_id);
   const wordType = stringValue(entry.word_type);
   const selmaho = stringValue(entry.selmaho);
+  const score = normalizeDictionaryScore(entry.score);
   const definition = stringValue(entry.definition);
   const notes = stringValue(entry.notes);
   const glosses = normalizeGlosses(entry.gloss_keywords);
@@ -1100,12 +1592,21 @@ function normalizeDictionaryEntry(entry) {
   }
 
   const embeddingText = stripDollarMarkup(embeddingParts.join("\n").trim());
+  const id = createDictionaryEntryId({
+    word,
+    definitionId,
+    wordType,
+    selmaho,
+    definition,
+  });
 
   return {
+    id,
     text: embeddingText || word || "lojban word",
     word,
     wordType,
     selmaho,
+    score,
     definition,
     notes,
     glosses,
@@ -1113,11 +1614,68 @@ function normalizeDictionaryEntry(entry) {
   };
 }
 
+function createDictionaryEntryId(parts) {
+  if (parts.word) {
+    return parts.word;
+  }
+  if (parts.definitionId) {
+    return `def:${parts.definitionId}`;
+  }
+  const fallbackSeed = [
+    parts.wordType,
+    parts.selmaho,
+    parts.definition,
+  ].join("\u241D");
+  return `entry:${hashString(fallbackSeed || "unknown-entry")}`;
+}
+
+function buildEntryMetadataHash(entry) {
+  const scoreToken =
+    typeof entry.score === "number" && Number.isFinite(entry.score)
+      ? String(entry.score)
+      : stringValue(entry.score);
+  return hashString(
+    [
+      entry.word,
+      entry.wordType,
+      entry.selmaho,
+      scoreToken,
+      entry.definition,
+      entry.notes,
+      entry.glosses.join("\u241F"),
+      entry.rafsi.join("\u241E"),
+    ].join("\u241D"),
+  );
+}
+
 function stripDollarMarkup(text) {
   if (!text) {
     return "";
   }
   return text.replace(/\$[^$]*\$/g, " ");
+}
+
+function hashString(input) {
+  let hash = 2166136261;
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(16).padStart(8, "0");
+}
+
+function normalizeDictionaryScore(value) {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return value;
+  }
+
+  const text = stringValue(value);
+  if (!text) {
+    return null;
+  }
+
+  const numeric = Number(text);
+  return Number.isFinite(numeric) ? numeric : text;
 }
 
 function normalizeGlosses(value) {
@@ -1175,6 +1733,29 @@ function stringValue(value) {
   return value.trim();
 }
 
+function formatDictionaryScore(value) {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    if (Number.isInteger(value)) {
+      return String(value);
+    }
+    return value.toFixed(3).replace(/\.?0+$/, "");
+  }
+
+  if (typeof value === "string") {
+    return value;
+  }
+
+  return "";
+}
+
+function formatSimilarityPercentage(value) {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return "";
+  }
+  const percentage = Math.round(value * 100);
+  return `${percentage}%`;
+}
+
 function formatNumber(value) {
   return new Intl.NumberFormat().format(value);
 }
@@ -1207,6 +1788,43 @@ function delay(ms) {
   return new Promise((resolve) => {
     window.setTimeout(resolve, ms);
   });
+}
+
+async function ensureMathJaxReady() {
+  if (globalThis.MathJax && typeof globalThis.MathJax.tex2mml === "function") {
+    return globalThis.MathJax;
+  }
+
+  if (!mathJaxReadyPromise) {
+    const existingConfig =
+      globalThis.MathJax && typeof globalThis.MathJax === "object"
+        ? globalThis.MathJax
+        : {};
+
+    globalThis.MathJax = {
+      ...existingConfig,
+      startup: {
+        ...(existingConfig.startup || {}),
+        typeset: false,
+      },
+    };
+
+    mathJaxReadyPromise = import("mathjax/tex-mml-chtml.js")
+      .then(() => globalThis.MathJax?.startup?.promise ?? null)
+      .then(() => {
+        if (!globalThis.MathJax || typeof globalThis.MathJax.tex2mml !== "function") {
+          throw new Error("MathJax loaded but tex2mml is unavailable.");
+        }
+        return globalThis.MathJax;
+      })
+      .catch((error) => {
+        console.warn("MathJax initialization failed.", error);
+        mathJaxReadyPromise = null;
+        return null;
+      });
+  }
+
+  return mathJaxReadyPromise;
 }
 
 function registerServiceWorker() {
